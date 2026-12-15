@@ -145,7 +145,7 @@ pip install -e ".[dev]"
 
 ## Running the Model
 
-Train and evaluate across rolling origins, writing per-fold metrics to CSV:
+Train and evaluate across rolling origins:
 
 ```bash
 ews-train --raw-file path/to/JSTdatasetR6.xlsx
@@ -162,15 +162,51 @@ python -m financial_crisis_ews.train --raw-file path/to/JSTdatasetR6.xlsx
 | Flag | Default | Description |
 |---|---|---|
 | `--raw-file` | required | Path to `JSTdatasetR6.xlsx` |
-| `--target-col` | `crisisJST` | Crisis indicator column |
-| `--budget` | `0.20` | Alert budget (share of years flagged) |
-| `--train-end` | `1950` | Cut-off year for imputation medians |
+| `--countries` | `USA UK` | JST country names to include, or `all` |
+| `--target-col` | `crisisJST` | Crisis onset column |
+| `--budget` | `0.20` | Alert budget (share of training-period years that would be flagged) |
 | `--horizon` | `2` | Warning horizon in years |
 | `--step-years` | `10` | Rolling window step |
 | `--min-train-years` | `30` | Minimum training span |
 | `--reports-dir` | `reports` | Output directory |
 
-Results are written to `<reports-dir>/rolling_metrics.csv`, one row per fold.
+Outputs in `<reports-dir>/`:
+
+- `rolling_metrics.csv`: one row per fold (cutoff, last training year, PR-AUC,
+  Brier, threshold, realised alert rate, crises scored and warned, confusion
+  counts).
+- `oos_predictions.csv`: every out-of-sample country-year with its probability,
+  alert and fold.
+
+The console prints **pooled** out-of-sample metrics. Each fold holds about 20
+country-years with one or two positives, so per-fold PR-AUC is very noisy;
+quote the pooled numbers.
+
+### Evaluation design
+
+For a cutoff year `c` the model is trained on years `< c - horizon` and tested
+on `[c, c + step)`.
+
+- **Embargo.** The label of year `t` asks whether a crisis starts in
+  `t+1 .. t+horizon`, so the last `horizon` years before the cutoff are left
+  out of training. Otherwise their labels would be built from crises inside the
+  test window.
+- **Fold-local preprocessing.** Median imputation and standardisation are
+  fitted on each fold's training rows only.
+- **Frozen threshold.** The alert threshold is the `1 - budget` quantile of the
+  model's *training-period* probabilities, so the realised test alert rate is
+  reported rather than forced to equal the budget.
+- **Labels by calendar year.** The target is looked up by year, not row
+  position, so it stays correct across the excluded war years; years whose
+  outcome is unknown (the last `horizon` years of the sample) are dropped
+  instead of being labelled "no crisis".
+- **Event recall.** A crisis counts as warned if any alert falls in the
+  `horizon` years before it. A crisis is only scored when part of its warning
+  window lies inside the evaluated period.
+
+The dashboard uses the dissertation's fixed split (train < 1970, validation
+1970–1989, test ≥ 1990) with the same embargo before each boundary, and freezes
+its threshold on the validation period.
 
 ---
 
@@ -180,8 +216,10 @@ Results are written to `<reports-dir>/rolling_metrics.csv`, one row per fold.
 streamlit run app/streamlit_app.py
 ```
 
-Place `JSTdatasetR6.xlsx` in `app/` and the dashboard picks it up
-automatically; otherwise it prompts you to upload the file.
+Place `JSTdatasetR6.xlsx` in `app/` (or point `EWS_JST_XLSX` at it) and the
+dashboard picks it up automatically; otherwise it prompts you to upload the
+file. Feature engineering is imported from `src/financial_crisis_ews`, so the
+dashboard and the CLI can no longer drift apart.
 
 ---
 
@@ -195,6 +233,9 @@ pytest
 ruff check src tests app
 ```
 
-The suite covers feature engineering, the rare-event metrics, and the rolling
-training loop, including a check that no fold trains on data from its own test
-window.
+The suite runs on synthetic data with the JST R6 column names (the real
+database is not redistributed). It covers feature engineering, the rare-event
+metrics, the rolling evaluation (including tests that perturbing later years
+cannot change a fold's predictions and that training stops a full horizon
+before each test window), the CLI, and a Streamlit `AppTest` smoke test that
+renders the dashboard and runs every on-demand button.

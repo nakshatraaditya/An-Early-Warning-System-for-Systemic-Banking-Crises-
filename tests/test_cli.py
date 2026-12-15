@@ -7,9 +7,8 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from tests.conftest import JST_CRISES as CRISES
 from tests.conftest import make_raw
-
-CRISES = {"USA": [1893, 1907, 1930, 1984, 2008], "GBR": [1890, 1931, 1974, 2007]}
 
 
 def run_cli(*args: str) -> subprocess.CompletedProcess:
@@ -43,7 +42,8 @@ class TestTrainingRun:
         result = run_cli("--raw-file", dataset, "--reports-dir", str(reports))
 
         assert result.returncode == 0, result.stderr
-        assert "DONE. Metrics:" in result.stdout
+        assert "pooled_pr_auc" in result.stdout
+        assert (reports / "oos_predictions.csv").exists()
 
         csv_path = reports / "rolling_metrics.csv"
         assert csv_path.exists()
@@ -76,3 +76,33 @@ class TestTrainingRun:
         assert run_cli("--raw-file", dataset, "--horizon", "1",
                        "--reports-dir", str(reports)).returncode == 0
         assert Path(reports / "rolling_metrics.csv").exists()
+
+
+class TestCountryFilter:
+    def test_defaults_to_usa_and_uk(self, tmp_path):
+        raw = make_raw(countries=("USA", "UK", "France"), crisis_years=CRISES)
+        path = tmp_path / "jst.xlsx"
+        raw.to_excel(path, index=False)
+        reports = tmp_path / "r"
+        assert run_cli("--raw-file", str(path), "--reports-dir", str(reports)).returncode == 0
+        preds = pd.read_csv(reports / "oos_predictions.csv")
+        assert set(preds["country"]) == {"USA", "UK"}
+
+    def test_unknown_country_fails(self, dataset, tmp_path):
+        result = run_cli("--raw-file", dataset, "--countries", "Atlantis",
+                         "--reports-dir", str(tmp_path / "r"))
+        assert result.returncode != 0
+        assert "Atlantis" in result.stderr
+
+    def test_budget_out_of_range_is_rejected(self, dataset, tmp_path):
+        result = run_cli("--raw-file", dataset, "--budget", "20",
+                         "--reports-dir", str(tmp_path / "r"))
+        assert result.returncode == 2
+
+
+def test_uk_only_run_models_uk_with_a_real_spread(dataset, tmp_path):
+    reports = tmp_path / "r"
+    result = run_cli("--raw-file", dataset, "--countries", "UK", "--reports-dir", str(reports))
+    assert result.returncode == 0, result.stderr
+    preds = pd.read_csv(reports / "oos_predictions.csv")
+    assert set(preds["country"]) == {"UK"}
