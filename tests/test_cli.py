@@ -98,3 +98,11 @@ class TestCountryFilter:
         result = run_cli("--raw-file", dataset, "--budget", "20",
                          "--reports-dir", str(tmp_path / "r"))
         assert result.returncode == 2
+
+
+def test_uk_only_run_models_uk_with_a_real_spread(dataset, tmp_path):
+    reports = tmp_path / "r"
+    result = run_cli("--raw-file", dataset, "--countries", "UK", "--reports-dir", str(reports))
+    assert result.returncode == 0, result.stderr
+    preds = pd.read_csv(reports / "oos_predictions.csv")
+    assert set(preds["country"]) == {"UK"}

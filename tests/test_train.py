@@ -107,3 +107,27 @@ class TestDegenerateInputs:
 
     def test_pooled_summary_of_nothing(self):
         assert pooled_summary(pd.DataFrame(), "crisisJST", 2) == {"n_oos": 0}
+
+
+class TestCalendarCutoffs:
+    def test_test_windows_are_contiguous_across_the_war_gap(self, run):
+        """1939-45 are dropped; folds must still tile the calendar so no
+        post-war year goes unscored (positional steps skipped 1946-51)."""
+        folds, preds = run
+        assert (folds["test_end_year"].iloc[:-1].to_numpy()
+                == folds["cutoff_year"].iloc[1:].to_numpy()).all()
+        assert set(range(1946, 1952)) <= set(preds["year"])
+
+    def test_cutoffs_sit_on_the_step_grid(self, prepared):
+        df_target, features = prepared
+        first = int(df_target["year"].min())
+        out = rolling_train_eval(df_target, features, "crisisJST", 0.2, min_train_years=35)
+        assert ((out["cutoff_year"] - first) % 10 == 0).all()
+        assert out["cutoff_year"].min() >= first + 35
+
+
+def test_single_country_run_keeps_the_us_benchmark():
+    raw = make_raw(crisis_years=JST_CRISES, seed=3, signal=0.15)
+    df_uk, _ = prepare_dataset(raw, horizon=2, countries=["UK"])
+    assert set(df_uk["country"]) == {"UK"}
+    assert df_uk["sovereign_spread"].notna().mean() > 0.9

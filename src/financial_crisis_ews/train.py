@@ -11,6 +11,7 @@ the training rows of the fold, so nothing from the test window is used.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -34,12 +35,24 @@ from financial_crisis_ews.features import (
 )
 from financial_crisis_ews.io import load_data, require_columns
 
+BENCHMARK_COUNTRY = "USA"  # sovereign_spread is each country's long rate minus the US one
+
 
 def prepare_dataset(
-    df_raw: pd.DataFrame, crisis_col: str = CRISIS_COL_DEFAULT, horizon: int = 2
+    df_raw: pd.DataFrame,
+    crisis_col: str = CRISIS_COL_DEFAULT,
+    horizon: int = 2,
+    countries: Iterable[str] | None = None,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Features, then target (by calendar year), then war-year removal and flags."""
+    """Features, then target (by calendar year), then war-year removal and flags.
+
+    ``countries`` restricts the modelled rows *after* features are built, so
+    ``df_raw`` can carry the US benchmark rows needed for ``sovereign_spread``
+    even when the US itself is not being modelled.
+    """
     df_feat, base_features = build_feature_frame(df_raw, crisis_col=crisis_col)
+    if countries is not None:
+        df_feat = df_feat[df_feat["country"].isin(list(countries))]
     df_target = create_target(df_feat, crisis_col=crisis_col, horizon=horizon)
     df_clean = apply_causal_cleaning(df_target, base_features)  # no imputation yet
     return df_clean.reset_index(drop=True), base_features
@@ -66,14 +79,16 @@ def rolling_train_eval(
     """Return one row of metrics per fold (and, optionally, the pooled
     out-of-sample predictions)."""
     df_target = df_target.sort_values(["country", "year"]).reset_index(drop=True)
-    years = sorted(df_target["year"].unique())
+    first_year, last_year = int(df_target["year"].min()), int(df_target["year"].max())
     missing_features = [f"{f}_missing" for f in base_features if f"{f}_missing" in df_target]
 
+    # Cutoffs step in calendar years, not positions in the list of observed
+    # years: with 1939-45 dropped, positional steps would let the next cutoff
+    # jump past the end of the current test window and leave years unscored.
+    first_cutoff = first_year + min_train_years
+    first_cutoff += -(first_cutoff - first_year) % step_years  # stay on the first_year + k*step grid
     rows, predictions = [], []
-    for i in range(0, len(years), step_years):
-        cutoff = int(years[i])
-        if cutoff < int(years[0]) + min_train_years:
-            continue
+    for cutoff in range(first_cutoff, last_year + 1, step_years):
         test_end = cutoff + step_years
 
         train_df = df_target[df_target["year"] < cutoff - horizon]
@@ -173,10 +188,18 @@ def main(argv: list[str] | None = None) -> None:
         p.error("--budget must be between 0 and 1")
     countries = None if [c.lower() for c in args.countries] == ["all"] else args.countries
 
-    df_raw = load_data(args.raw_file, countries=countries, crisis_col=args.target_col)
+    # Load the US rows too: they are the sovereign_spread benchmark.
+    load_countries = None if countries is None else [*countries, BENCHMARK_COUNTRY]
+    df_raw = load_data(args.raw_file, countries=load_countries, crisis_col=args.target_col)
     require_columns(df_raw, JST_REQUIRED_COLUMNS + [args.target_col])
+    if countries is not None:
+        unknown = sorted(set(countries) - set(df_raw["country"]))
+        if unknown:
+            raise ValueError(f"No rows for countries {unknown}")
 
-    df_target, base_features = prepare_dataset(df_raw, args.target_col, args.horizon)
+    df_target, base_features = prepare_dataset(
+        df_raw, args.target_col, args.horizon, countries=countries
+    )
     folds, preds = rolling_train_eval(
         df_target, base_features, args.target_col, args.budget,
         horizon=args.horizon, step_years=args.step_years,
