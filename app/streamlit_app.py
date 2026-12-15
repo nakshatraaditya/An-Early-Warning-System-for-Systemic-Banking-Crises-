@@ -1,6 +1,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -39,6 +41,22 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
+try:
+    import financial_crisis_ews  # noqa: F401
+except ImportError:  # running from a checkout without `pip install -e .`
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from financial_crisis_ews.evaluation import budget_threshold_topk
+from financial_crisis_ews.evaluation import event_level_recall as _event_level_recall
+from financial_crisis_ews.features import (
+    BEHAVIOURAL_FEATURES,
+    MACRO_FEATURES,
+    apply_causal_cleaning,
+    create_target,
+)
+from financial_crisis_ews.features import build_feature_frame as _build_feature_frame
+from financial_crisis_ews.io import load_data as _load_data
+
 # =============================================================================
 # STREAMLIT CONFIG
 # =============================================================================
@@ -49,7 +67,7 @@ st.set_page_config(
 )
 
 APP_DIR = Path(__file__).parent
-JST_XLSX = APP_DIR / "JSTdatasetR6.xlsx"
+JST_XLSX = Path(os.environ.get("EWS_JST_XLSX", APP_DIR / "JSTdatasetR6.xlsx"))
 
 st.markdown(
     """
@@ -112,18 +130,6 @@ def require_columns(df: pd.DataFrame, cols, where: str):
             f"Available columns (first 40): {list(df.columns)[:40]}"
         )
 
-def detect_equity_column(df: pd.DataFrame) -> str | None:
-    candidates = ["eq_tr", "eq_tr_interp", "eq_tr_total", "eq_tr_ann"]
-    for c in candidates:
-        if c in df.columns and df[c].notna().any():
-            return c
-    return None
-
-def budget_threshold_topk(probs: np.ndarray, budget: float) -> float:
-    if len(probs) == 0:
-        return 1.0
-    return float(np.quantile(probs, 1.0 - budget))
-
 def crisis_episodes(crisis_years: list[int]) -> list[tuple[int, int]]:
     if not crisis_years:
         return []
@@ -141,18 +147,7 @@ def crisis_episodes(crisis_years: list[int]) -> list[tuple[int, int]]:
     return eps
 
 def event_level_recall(df_period: pd.DataFrame, alerts: np.ndarray) -> float:
-    tmp = df_period[["country", "year", "crisisJST"]].copy()
-    tmp["alert"] = alerts
-    captured, total = 0, 0
-    for _, sub in tmp.groupby("country"):
-        sub = sub.sort_values("year")
-        crisis_years = sub.loc[sub["crisisJST"] == 1, "year"].astype(int).tolist()
-        for cy in crisis_years:
-            total += 1
-            w = sub[(sub["year"] >= cy - 2) & (sub["year"] <= cy - 1)]
-            if w["alert"].sum() > 0:
-                captured += 1
-    return np.nan if total == 0 else captured / total
+    return _event_level_recall(df_period, alerts, crisis_col="crisisJST", horizon=2)
 
 def event_table(risk_full: pd.DataFrame, threshold: float, window=(2, 1)) -> pd.DataFrame:
     left, right = window
@@ -190,7 +185,7 @@ def confusion_heatmap(cm: np.ndarray, title: str):
             tooltip=["actual:N", "pred:N", "count:Q"],
         ).properties(height=220, title=title)
         text = alt.Chart(long).mark_text().encode(x="pred:N", y="actual:N", text="count:Q")
-        st.altair_chart(chart + text, use_container_width=True)
+        st.altair_chart(chart + text, width="stretch")
     else:
         fig, ax = plt.subplots(figsize=(4.2, 3.0))
         ax.imshow(cm)
@@ -278,140 +273,30 @@ def matplotlib_risk_chart_with_crises(risk_df: pd.DataFrame, threshold: float, t
 # FEATURE ENGINEERING (Leakage-safe)
 # =============================================================================
 def load_data(path: str) -> pd.DataFrame:
-    df = pd.read_excel(path)
-    require_columns(df, ["country", "year"], "loading")
-    df["country"] = df["country"].astype(str).str.strip()
-    df = df[df["country"].isin(COUNTRIES_FIXED)].copy()
-    df = df.sort_values(["country", "year"]).reset_index(drop=True)
-    if "crisisJST" not in df.columns:
-        df["crisisJST"] = 0
-    df["crisisJST"] = df["crisisJST"].fillna(0).astype(int)
-    return df
-
-def engineer_macro_features(df: pd.DataFrame):
-    df = df.copy()
-    required = ["lev", "noncore", "ltd", "hpnom", "cpi", "tloans", "ltrate", "stir", "money", "gdp", "ca"]
-    require_columns(df, required, "macro feature engineering")
-
-    df["leverage_risk"] = 1 / (df["lev"].astype(float) + 0.01)
-
-    def expanding_z_causal(s: pd.Series) -> pd.Series:
-        mu = s.expanding().mean().shift(1)
-        sd = s.expanding().std().shift(1).replace(0, np.nan)
-        return (s - mu) / (sd + 1e-9)
-
-    df["noncore_z"] = df.groupby("country")["noncore"].transform(expanding_z_causal)
-    df["ltd_z"] = df.groupby("country")["ltd"].transform(expanding_z_causal)
-    df["leverage_z"] = df.groupby("country")["leverage_risk"].transform(expanding_z_causal)
-
-    df["banking_fragility"] = 0.4 * df["noncore_z"] + 0.3 * df["ltd_z"] + 0.3 * df["leverage_z"]
-
-    df["hp_real"] = df["hpnom"].astype(float) / (df["cpi"].astype(float) + 1e-9)
-    df["hp_trend"] = df.groupby("country")["hp_real"].transform(lambda s: s.rolling(10, min_periods=5).mean())
-    df["housing_bubble"] = (df["hp_real"] - df["hp_trend"]) / (df["hp_trend"] + 1e-9)
-
-    df["real_credit"] = df["tloans"].astype(float) / (df["cpi"].astype(float) + 1e-9)
-    df["credit_growth"] = df.groupby("country")["real_credit"].pct_change()
-
-    df["yield_curve"] = df["ltrate"].astype(float) - df["stir"].astype(float)
-
-    us_ltrate = (
-        df[df["country"] == "USA"]
-        .drop_duplicates("year")
-        .set_index("year")["ltrate"]
-        .to_dict()
-    )
-    df["us_ltrate"] = df["year"].map(us_ltrate)
-    df["sovereign_spread"] = df["ltrate"].astype(float) - df["us_ltrate"].astype(float)
-
-    df["money_gdp"] = df["money"].astype(float) / (df["gdp"].astype(float) + 1e-9)
-    df["money_expansion"] = df.groupby("country")["money_gdp"].pct_change()
-
-    df["ca_gdp"] = df["ca"].astype(float) / (df["gdp"].astype(float) + 1e-9)
-
-    macro_features = [
-        "housing_bubble",
-        "credit_growth",
-        "banking_fragility",
-        "sovereign_spread",
-        "yield_curve",
-        "money_expansion",
-        "ca_gdp",
-    ]
-    return df, macro_features
-
-def engineer_behavioral_features(df: pd.DataFrame):
-    df = df.copy()
-    eq_col = detect_equity_column(df)
-
-    if eq_col:
-        df["market_volatility"] = (
-            df.groupby("country")[eq_col]
-            .transform(lambda s: s.rolling(5, min_periods=3).std().shift(1))
-        )
-    else:
-        df["market_volatility"] = np.nan
-
-    if "risky_tr" in df.columns and "safe_tr" in df.columns:
-        df["risk_appetite"] = (df["risky_tr"].astype(float) - df["safe_tr"].astype(float)).groupby(df["country"]).shift(1)
-    else:
-        df["risk_appetite"] = np.nan
-
-    if "debtgdp" in df.columns and "stir" in df.columns:
-        df["debt_service_risk"] = (df["debtgdp"].astype(float) * df["stir"].astype(float)).groupby(df["country"]).shift(1)
-    else:
-        df["debt_service_risk"] = np.nan
-
-    behav_features = ["market_volatility", "risk_appetite", "debt_service_risk"]
-    return df, behav_features
+    return _load_data(path, countries=COUNTRIES_FIXED)
 
 def build_feature_frame(df_raw: pd.DataFrame):
-    df, macro = engineer_macro_features(df_raw)
-    df, behav = engineer_behavioral_features(df)
-    base_features = macro + behav
-    keep = ["country", "year", "crisisJST"] + base_features
-    df = df[keep].replace([np.inf, -np.inf], np.nan).copy()
-    return df, base_features, macro, behav
+    df, base_features = _build_feature_frame(df_raw)
+    return df, base_features, list(MACRO_FEATURES), list(BEHAVIOURAL_FEATURES)
 
-def apply_causal_cleaning(df: pd.DataFrame, base_features: list[str], train_end_year: int):
-    df = df.copy()
-    df = df[~df["year"].between(1914, 1918)]
-    df = df[~df["year"].between(1939, 1945)]
+def prepare_target(df_feat: pd.DataFrame, base_features: list[str], horizon: int) -> pd.DataFrame:
+    """Label by calendar year first, then drop war years and impute with
+    medians from the training period only."""
+    df_t = create_target(df_feat, horizon=horizon)
+    return apply_causal_cleaning(df_t, base_features, train_end_year=TRAIN_END).reset_index(drop=True)
 
-    for col in base_features:
-        df[f"{col}_missing"] = df[col].isna().astype(int)
+def split_frames(df_target: pd.DataFrame, horizon: int):
+    """Train / validation / test with a `horizon`-year embargo before each boundary.
 
-    df[base_features] = df.groupby("country")[base_features].transform(lambda x: x.ffill(limit=3))
-
-    train_df = df[df["year"] < train_end_year].copy()
-    country_medians = train_df.groupby("country")[base_features].median(numeric_only=True).to_dict(orient="index")
-    global_medians = train_df[base_features].median(numeric_only=True).to_dict()
-
-    def fill_row(row):
-        c = row["country"]
-        for f in base_features:
-            if pd.isna(row[f]):
-                v = country_medians.get(c, {}).get(f, np.nan)
-                if pd.isna(v):
-                    v = global_medians.get(f, np.nan)
-                if pd.isna(v):
-                    v = 0.0
-                row[f] = v
-        return row
-
-    df = df.apply(fill_row, axis=1)
-    return df
-
-def create_target(df: pd.DataFrame, horizon: int):
-    df = df.copy()
-    future_max = None
-    for k in range(1, horizon + 1):
-        shifted = df.groupby("country")["crisisJST"].shift(-k)
-        future_max = shifted if future_max is None else np.maximum(future_max, shifted)
-    df["target"] = future_max
-    df = df.dropna(subset=["target"]).copy()
-    df["target"] = df["target"].astype(int)
-    return df
+    The label of year t looks at crises in t+1..t+horizon, so the last
+    `horizon` years before a split would otherwise be labelled with crises from
+    the next period.
+    """
+    y = df_target["year"]
+    train_df = df_target[y < TRAIN_END - horizon].copy()
+    val_df = df_target[(y >= VAL_START) & (y < VAL_END - horizon)].copy()
+    test_df = df_target[y >= TEST_START].copy()
+    return train_df, val_df, test_df
 
 
 # =============================================================================
@@ -443,13 +328,12 @@ def train_eval_budgeted_fixed_model(
     base_features: list[str],
     budget: float,
     model_name: str,
+    horizon: int = 2,
 ):
     missing_features = [f"{f}_missing" for f in base_features]
     all_features = base_features + missing_features
 
-    train_df = df_target[df_target["year"] < TRAIN_END].copy()
-    val_df = df_target[(df_target["year"] >= VAL_START) & (df_target["year"] < VAL_END)].copy()
-    test_df = df_target[df_target["year"] >= TEST_START].copy()
+    train_df, val_df, test_df = split_frames(df_target, horizon)
 
     X_train = train_df[all_features]
     y_train = train_df["target"].values
@@ -503,11 +387,10 @@ def train_eval_budgeted_fixed_model(
         "test_alerts": test_alerts,
     }
 
-def validation_model_comparison(df_target: pd.DataFrame, base_features: list[str], budget: float):
+def validation_model_comparison(df_target: pd.DataFrame, base_features: list[str], budget: float, horizon: int = 2):
     missing_features = [f"{f}_missing" for f in base_features]
 
-    train_df = df_target[df_target["year"] < TRAIN_END].copy()
-    val_df = df_target[(df_target["year"] >= VAL_START) & (df_target["year"] < VAL_END)].copy()
+    train_df, val_df, _ = split_frames(df_target, horizon)
 
     scaler = StandardScaler()
     Xtr_cont = scaler.fit_transform(train_df[base_features])
@@ -543,11 +426,11 @@ def validation_model_comparison(df_target: pd.DataFrame, base_features: list[str
 # =============================================================================
 # ROBUSTNESS 
 # =============================================================================
-def robustness_horizon(df_clean: pd.DataFrame, base_features: list[str], budget: float, model_name: str):
+def robustness_horizon(df_feat: pd.DataFrame, base_features: list[str], budget: float, model_name: str):
     rows = []
     for h in HORIZON_GRID:
-        df_t = create_target(df_clean, horizon=h).reset_index(drop=True)
-        out = train_eval_budgeted_fixed_model(df_t, base_features=base_features, budget=budget, model_name=model_name)
+        df_t = prepare_target(df_feat, base_features, h)
+        out = train_eval_budgeted_fixed_model(df_t, base_features=base_features, budget=budget, model_name=model_name, horizon=h)
         r = out["headline"].copy()
         r["Horizon"] = h
         rows.append(r)
@@ -556,7 +439,7 @@ def robustness_horizon(df_clean: pd.DataFrame, base_features: list[str], budget:
 def robustness_budget(df_target: pd.DataFrame, base_features: list[str], horizon: int, model_name: str):
     rows = []
     for b in BUDGET_GRID:
-        out = train_eval_budgeted_fixed_model(df_target, base_features=base_features, budget=b, model_name=model_name)
+        out = train_eval_budgeted_fixed_model(df_target, base_features=base_features, budget=b, model_name=model_name, horizon=horizon)
         r = out["headline"].copy()
         r["Budget"] = b
         r["Horizon"] = horizon
@@ -566,7 +449,7 @@ def robustness_budget(df_target: pd.DataFrame, base_features: list[str], horizon
 # =============================================================================
 # ABLATION 
 # =============================================================================
-def run_ablation(df_target, macro_features, behav_features, budget=0.20):
+def run_ablation(df_target, macro_features, behav_features, budget=0.20, horizon=2):
     results = []
     feature_sets = {
         "Macro only (+missing)": (macro_features, True),
@@ -575,9 +458,7 @@ def run_ablation(df_target, macro_features, behav_features, budget=0.20):
         "Macro+Behavioural (NO missing)": (macro_features + behav_features, False),
     }
 
-    train_df = df_target[df_target["year"] < TRAIN_END].copy()
-    val_df = df_target[(df_target["year"] >= VAL_START) & (df_target["year"] < VAL_END)].copy()
-    test_df = df_target[df_target["year"] >= TEST_START].copy()
+    train_df, val_df, test_df = split_frames(df_target, horizon)
 
     for name, (feats, use_missing) in feature_sets.items():
         miss = [f"{f}_missing" for f in feats] if use_missing else []
@@ -635,6 +516,7 @@ def compute_shap_artifacts(
     model_name: str,
     budget: float,
     sample_n: int = 250,
+    horizon: int = 2,
 ):
     if not SHAP_OK:
         return None, None, "SHAP is not installed. Add `shap` to requirements.txt."
@@ -645,7 +527,7 @@ def compute_shap_artifacts(
     missing_features = [f"{f}_missing" for f in base_features]
     all_features = base_features + missing_features
 
-    out = train_eval_budgeted_fixed_model(df_target, base_features=base_features, budget=budget, model_name=model_name)
+    out = train_eval_budgeted_fixed_model(df_target, base_features=base_features, budget=budget, model_name=model_name, horizon=horizon)
     model = out["model"]
     scaler = out["scaler"]
 
@@ -666,7 +548,7 @@ def compute_shap_artifacts(
 
     try:
         if model_name == "Logistic Regression":
-            explainer = shap.LinearExplainer(model, X_sample_df, feature_perturbation="interventional")
+            explainer = shap.LinearExplainer(model, shap.maskers.Independent(X_sample_df))
             shap_values = explainer(X_sample_df)
         else:
             explainer = shap.TreeExplainer(model)
@@ -683,10 +565,10 @@ def compute_shap_artifacts(
 def build_main_bundle(xlsx_path: str, horizon: int, budget: float, model_name: str):
     df_raw = load_data(xlsx_path)
     df_feat, base_features, macro_features, behav_features = build_feature_frame(df_raw)
-    df_clean = apply_causal_cleaning(df_feat, base_features=base_features, train_end_year=TRAIN_END)
-    df_target = create_target(df_clean, horizon=horizon).reset_index(drop=True)
+    df_target = prepare_target(df_feat, base_features, horizon)
+    df_clean = df_target
 
-    out = train_eval_budgeted_fixed_model(df_target, base_features=base_features, budget=budget, model_name=model_name)
+    out = train_eval_budgeted_fixed_model(df_target, base_features=base_features, budget=budget, model_name=model_name, horizon=horizon)
 
     model = out["model"]
     scaler = out["scaler"]
@@ -701,10 +583,11 @@ def build_main_bundle(xlsx_path: str, horizon: int, budget: float, model_name: s
     risk_full = df_target[["country", "year", "crisisJST", "target"]].copy()
     risk_full["prob"] = probs_full
 
-    val_results_df = validation_model_comparison(df_target, base_features=base_features, budget=budget)
+    val_results_df = validation_model_comparison(df_target, base_features=base_features, budget=budget, horizon=horizon)
 
     return {
         "df_clean": df_clean,
+        "df_feat": df_feat,
         "df_target": df_target,
         "risk_full": risk_full,
         "base_features": base_features,
@@ -859,7 +742,7 @@ with tabs[0]:
                     title="Predicted crisis probability (with crisis-year bands + markers)",
                     threshold=thr_used
                 ),
-                use_container_width=True
+                width="stretch"
             )
         else:
             matplotlib_risk_chart_with_crises(
@@ -884,7 +767,7 @@ with tabs[0]:
 # TAB 2: Model Comparison
 with tabs[1]:
     st.subheader("Fixed validation comparison (1970–1990)")
-    st.dataframe(val_results_df, use_container_width=True)
+    st.dataframe(val_results_df, width="stretch")
 
     train_df, val_df, test_df = bundle["splits"]
     Xtr, Xva, Xte, ytr, yva, yte = bundle["matrices"]
@@ -927,12 +810,11 @@ with tabs[3]:
 
     if st.button("Run robustness: Horizon sensitivity (H=1,2,3)"):
         with st.spinner("Running horizon robustness..."):
-            df_clean_local = df_clean.copy()
             base_features_local = bundle["base_features"]
-            horizon_sens = robustness_horizon(df_clean_local, base_features_local, budget=budget, model_name=DEFAULT_MODEL)
+            horizon_sens = robustness_horizon(bundle["df_feat"], base_features_local, budget=budget, model_name=DEFAULT_MODEL)
 
         show_cols = ["BestModel", "Budget", "FrozenThr", "Test_PR_AUC", "Test_EventRecall", "Test_AlertRate", "Test_F1", "Test_ROC_AUC", "Horizon"]
-        st.dataframe(horizon_sens[show_cols], use_container_width=True)
+        st.dataframe(horizon_sens[show_cols], width="stretch")
 
     if st.button("Run robustness: Budget sensitivity (10%,20%,30%)"):
         with st.spinner("Running budget robustness..."):
@@ -940,7 +822,7 @@ with tabs[3]:
             budget_sens = robustness_budget(df_target, base_features_local, horizon=horizon, model_name=DEFAULT_MODEL)
 
         show_cols2 = ["BestModel", "Budget", "FrozenThr", "Test_PR_AUC", "Test_EventRecall", "Test_AlertRate", "Test_F1", "Test_ROC_AUC", "Horizon"]
-        st.dataframe(budget_sens[show_cols2], use_container_width=True)
+        st.dataframe(budget_sens[show_cols2], width="stretch")
 
 # -----------------------------------------------------------------------------
 # TAB 5: Ablation (Run)
@@ -950,8 +832,8 @@ with tabs[4]:
 
     if st.button("Run ablation"):
         with st.spinner("Running ablation..."):
-            ab = run_ablation(df_target, bundle["macro_features"], bundle["behav_features"], budget=budget)
-        st.dataframe(ab, use_container_width=True)
+            ab = run_ablation(df_target, bundle["macro_features"], bundle["behav_features"], budget=budget, horizon=horizon)
+        st.dataframe(ab, width="stretch")
 
 # -----------------------------------------------------------------------------
 # TAB 6: Policy Evidence
@@ -968,11 +850,11 @@ with tabs[5]:
         if ev.empty:
             st.info("No crisis episodes detected in this selection.")
         else:
-            st.dataframe(ev.sort_values(["country", "crisis_start"]), use_container_width=True)
+            st.dataframe(ev.sort_values(["country", "crisis_start"]), width="stretch")
             summary = ev.groupby("country")["captured"].agg(["sum", "count"]).reset_index()
             summary["capture_rate"] = summary["sum"] / summary["count"]
             st.markdown("**Capture rate by country**")
-            st.dataframe(summary, use_container_width=True)
+            st.dataframe(summary, width="stretch")
 
 # -----------------------------------------------------------------------------
 # TAB 7: SHAP
@@ -995,6 +877,7 @@ with tabs[6]:
                     model_name=DEFAULT_MODEL,
                     budget=budget,
                     sample_n=sample_n,
+                    horizon=horizon,
                 )
 
             if err is not None:

@@ -74,6 +74,18 @@ class TestEventLevelRecall:
         assert event_level_recall(df, alerts, "crisisJST") == 0.5
 
 
+    def test_horizon_widens_the_window(self):
+        df = self._frame()
+        alerts = (df["year"] == 2005).astype(int).to_numpy()
+        assert event_level_recall(df, alerts, "crisisJST", horizon=2) == 0.0
+        assert event_level_recall(df, alerts, "crisisJST", horizon=3) == 1.0
+
+    def test_crisis_with_no_window_years_in_period_is_not_scored(self):
+        """A crisis in the first test year cannot be warned about within the window."""
+        df = self._frame(crisis_year=2000)
+        assert np.isnan(event_level_recall(df, np.zeros(len(df)), "crisisJST"))
+
+
 class TestBinaryMetrics:
     def test_perfect_separation(self):
         y_true = np.array([0, 0, 1, 1])
